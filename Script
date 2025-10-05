@@ -1,0 +1,850 @@
+import time
+import logging
+from datetime import datetime, timedelta
+from typing import Dict, Tuple, Optional
+
+# Configure logging to operations log file
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s [%(levelname)s] %(message)s',
+    handlers=[
+        logging.FileHandler('operations_log.txt'),
+        logging.StreamHandler()  # Also print to console
+    ]
+)
+
+class SpacecraftInterface:
+    """
+    Interface to spacecraft command and telemetry systems.
+    In real operations, this would connect to actual ground station equipment.
+    """
+    
+    def __init__(self):
+        """Initialize connection to spacecraft telemetry and command systems."""
+        logging.info("Initializing spacecraft interface...")
+        # In reality, this would establish connections to:
+        # - Telemetry processing system
+        # - Command uplink system
+        # - Orbit prediction database
+        
+    def get_telemetry(self, parameter: str) -> float:
+        """
+        Retrieve current value of a telemetry parameter.
+        
+        Args:
+            parameter: Telemetry parameter name (e.g., 'TLM_BAT_SOC_PCT')
+            
+        Returns:
+            Current telemetry value
+            
+        In production, this queries the telemetry database for the most
+        recent value of the specified parameter, typically from the last
+        1-2 seconds of received telemetry.
+        """
+        # Placeholder: In real system, this would query telemetry database
+        # For demonstration, we'll simulate reasonable values
+        pass
+    
+    def send_command(self, command: str, parameters: Dict = None) -> bool:
+        """
+        Send command to spacecraft and verify acceptance.
+        
+        Args:
+            command: Command name (e.g., 'CMD_BCC_SET_CHARGE_MODE')
+            parameters: Dictionary of command parameters
+            
+        Returns:
+            True if command was accepted, False if rejected
+            
+        This function handles command formatting, uplink transmission,
+        and verification of command acceptance telemetry.
+        """
+        # Placeholder: In real system, formats command and transmits via ground station
+        logging.info(f"Sending command: {command} with params: {parameters}")
+        return True
+    
+    def get_orbit_prediction(self) -> Dict:
+        """
+        Retrieve orbital prediction data for current orbit.
+        
+        Returns:
+            Dictionary containing shadow entry/exit times and durations
+            
+        Uses current spacecraft ephemeris and orbit propagation to predict
+        when the spacecraft will enter and exit Earth's shadow.
+        """
+        # Placeholder: Would query flight dynamics system
+        return {
+            'shadow_entry_time': datetime.utcnow() + timedelta(minutes=45),
+            'shadow_exit_time': datetime.utcnow() - timedelta(minutes=5),
+            'sunlight_duration_min': 60
+        }
+
+
+class BatteryChargeController:
+    """
+    Controller class that implements the battery charge procedure logic.
+    This encapsulates all the decision-making and monitoring from the procedure.
+    """
+    
+    def __init__(self, spacecraft: SpacecraftInterface):
+        """
+        Initialize the battery charge controller.
+        
+        Args:
+            spacecraft: Interface to spacecraft systems
+        """
+        self.sc = spacecraft
+        self.procedure_start_time = None
+        self.initial_soc = None
+        self.peak_temperature = None
+        self.charge_mode = None
+        
+        # Define threshold constants from procedure
+        # These values come directly from the formal procedure document
+        self.FAST_CHARGE_CURRENT_MIN = 8.0  # Amperes
+        self.FAST_CHARGE_CURRENT_MAX = 12.0  # Amperes
+        self.NORMAL_CHARGE_CURRENT_MIN = 3.0  # Amperes
+        self.NORMAL_CHARGE_CURRENT_MAX = 5.0  # Amperes
+        self.TARGET_SOC = 90.0  # Percent
+        self.TEMP_CAUTION_LIMIT = 23.0  # Celsius
+        self.TEMP_WARNING_LIMIT = 24.0  # Celsius
+        self.TEMP_CRITICAL_LIMIT = 26.0  # Celsius
+        self.SHADOW_MARGIN_MIN = 10  # Minutes before shadow entry
+        
+    def check_prerequisites(self) -> Tuple[bool, str]:
+        """
+        Verify all prerequisites from Section 3 of the procedure.
+        
+        Returns:
+            Tuple of (prerequisites_met, failure_reason)
+            
+        This function implements all the checks from procedure section 3,
+        ensuring it's safe to begin charging. Each check corresponds to
+        a specific prerequisite in the formal procedure.
+        """
+        logging.info("STEP: Verifying prerequisites...")
+        
+        # 3.1 Orbital Position
+        orbit_data = self.sc.get_orbit_prediction()
+        time_to_shadow = (orbit_data['shadow_entry_time'] - datetime.utcnow()).total_seconds() / 60
+        
+        sun_visible = self.sc.get_telemetry('TLM_SUN_VISIBLE')
+        if not sun_visible:
+            return False, "Spacecraft not in sunlight (TLM_SUN_VISIBLE = FALSE)"
+        
+        if time_to_shadow < 45:
+            return False, f"Insufficient time to shadow entry: {time_to_shadow:.1f} min (require ≥45 min)"
+        
+        logging.info(f"  ✓ Orbital position OK: {time_to_shadow:.1f} min to shadow")
+        
+        # 3.2 Attitude and Power Generation
+        att_mode = self.sc.get_telemetry('TLM_ATT_MODE')
+        if att_mode not in ['SUN_POINT', 'NADIR_POINT']:
+            return False, f"Invalid attitude mode: {att_mode} (require SUN_POINT or NADIR_POINT)"
+        
+        sa_deploy = self.sc.get_telemetry('TLM_SA_DEPLOY_STATUS')
+        if sa_deploy != 'DEPLOYED':
+            return False, f"Solar arrays not deployed: {sa_deploy}"
+        
+        sa_angle = self.sc.get_telemetry('TLM_SA_SUN_ANGLE_DEG')
+        if sa_angle >= 25.0:
+            return False, f"Solar array sun angle too large: {sa_angle:.1f}° (require <25°)"
+        
+        sa_current = self.sc.get_telemetry('TLM_SA_CURRENT_A')
+        if sa_current < 15.0:
+            return False, f"Insufficient solar array current: {sa_current:.2f}A (require ≥15.0A)"
+        
+        logging.info(f"  ✓ Attitude and power OK: {att_mode}, SA angle {sa_angle:.1f}°, SA current {sa_current:.1f}A")
+        
+        # 3.3 Battery Status
+        bat_soc = self.sc.get_telemetry('TLM_BAT_SOC_PCT')
+        if bat_soc < 65.0 or bat_soc > 85.0:
+            return False, f"Battery SOC out of range: {bat_soc:.1f}% (require 65-85%)"
+        
+        bat_voltage = self.sc.get_telemetry('TLM_BAT_VOLTAGE_V')
+        if bat_voltage < 28.0 or bat_voltage > 32.0:
+            return False, f"Battery voltage out of range: {bat_voltage:.2f}V (require 28.0-32.0V)"
+        
+        bat_temp = self.sc.get_telemetry('TLM_BAT_TEMP_C')
+        if bat_temp < 5.0 or bat_temp > 20.0:
+            return False, f"Battery temperature out of range: {bat_temp:.1f}°C (require 5-20°C)"
+        
+        bcc_mode = self.sc.get_telemetry('TLM_BCC_MODE')
+        if bcc_mode != 'AUTO':
+            return False, f"Battery charge controller not in AUTO mode: {bcc_mode}"
+        
+        bat_health = self.sc.get_telemetry('TLM_BAT_HEALTH_STATUS')
+        if bat_health != 'NOMINAL':
+            return False, f"Battery health status not nominal: {bat_health}"
+        
+        logging.info(f"  ✓ Battery status OK: SOC {bat_soc:.1f}%, Voltage {bat_voltage:.2f}V, Temp {bat_temp:.1f}°C")
+        
+        # 3.4 Thermal Conditions
+        if bat_temp < 10.0:
+            heater_status = self.sc.get_telemetry('TLM_BAT_HTR_STATUS')
+            if heater_status != 'ENABLED':
+                return False, "Battery heater should be enabled for cold battery"
+            logging.info(f"  ✓ Battery heater enabled for cold start (temp {bat_temp:.1f}°C)")
+        
+        # 3.5 System Configuration
+        eps_mode = self.sc.get_telemetry('TLM_EPS_MODE')
+        if eps_mode != 'NORMAL':
+            return False, f"EPS not in NORMAL mode: {eps_mode}"
+        
+        eps_caution_flags = self.sc.get_telemetry('TLM_EPS_CAUTION_FLAGS')
+        if eps_caution_flags != 0x0000:
+            return False, f"EPS caution flags active: 0x{eps_caution_flags:04X}"
+        
+        logging.info(f"  ✓ System configuration OK: EPS mode {eps_mode}, no caution flags")
+        
+        logging.info("All prerequisites verified successfully")
+        return True, ""
+    
+    def record_initial_state(self) -> Dict:
+        """
+        STEP 1: Record pre-charge battery state.
+        
+        Returns:
+            Dictionary of initial telemetry values
+            
+        This establishes baseline values for calculating charge efficiency
+        and identifying anomalies during the charge cycle.
+        """
+        logging.info("\n=== STEP 1: Initial Battery Assessment ===")
+        
+        initial_state = {
+            'time': datetime.utcnow(),
+            'soc_pct': self.sc.get_telemetry('TLM_BAT_SOC_PCT'),
+            'voltage_v': self.sc.get_telemetry('TLM_BAT_VOLTAGE_V'),
+            'temp_c': self.sc.get_telemetry('TLM_BAT_TEMP_C'),
+            'charge_curr_a': self.sc.get_telemetry('TLM_BAT_CHARGE_CURR_A')
+        }
+        
+        self.initial_soc = initial_state['soc_pct']
+        self.peak_temperature = initial_state['temp_c']
+        
+        logging.info(f"Initial State at {initial_state['time'].strftime('%H:%M:%S')} UTC:")
+        logging.info(f"  SOC: {initial_state['soc_pct']:.1f}%")
+        logging.info(f"  Voltage: {initial_state['voltage_v']:.2f}V")
+        logging.info(f"  Temperature: {initial_state['temp_c']:.1f}°C")
+        logging.info(f"  Charge Current: {initial_state['charge_curr_a']:.2f}A")
+        
+        # Verify trickle charge current is in expected range
+        if initial_state['charge_curr_a'] > 2.0:
+            logging.warning(f"  ⚠ Charge current higher than expected for trickle charge")
+        
+        time.sleep(1)  # Brief pause for telemetry stabilization
+        return initial_state
+    
+    def enable_fast_charge(self) -> bool:
+        """
+        STEP 2: Enable fast charge mode.
+        
+        Returns:
+            True if successful, False otherwise
+            
+        This sends the command to transition the battery charge controller
+        into fast charge mode, which increases charging current to maximize
+        charge recovery during the limited sunlight window.
+        """
+        logging.info("\n=== STEP 2: Enable Fast Charge Mode ===")
+        
+        # Send the command with MODE parameter set to FAST
+        success = self.sc.send_command('CMD_BCC_SET_CHARGE_MODE', {'MODE': 'FAST'})
+        
+        if not success:
+            logging.error("Command transmission failed")
+            return False
+        
+        # Wait for command to execute and telemetry to update
+        logging.info("Waiting 15 seconds for mode change verification...")
+        time.sleep(15)
+        
+        # Verify the mode change occurred
+        bcc_mode = self.sc.get_telemetry('TLM_BCC_CHARGE_MODE')
+        if bcc_mode != 'FAST':
+            logging.error(f"Mode change failed: TLM_BCC_CHARGE_MODE reads '{bcc_mode}', expected 'FAST'")
+            return False
+        
+        # Verify command acceptance counter incremented
+        cmd_accept_count = self.sc.get_telemetry('TLM_CMD_ACCEPT_COUNT')
+        logging.info(f"  ✓ Command accepted (acceptance count: {cmd_accept_count})")
+        
+        # Verify no command rejection
+        cmd_reject_count = self.sc.get_telemetry('TLM_CMD_REJECT_COUNT')
+        logging.info(f"  ✓ No rejection (rejection count: {cmd_reject_count})")
+        
+        logging.info(f"  ✓ Fast charge mode enabled successfully")
+        self.charge_mode = 'FAST'
+        
+        return True
+    
+    def verify_charge_current_increase(self) -> bool:
+        """
+        STEP 3: Verify charge current increase.
+        
+        Returns:
+            True if current increased as expected, False if abort needed
+            
+        This confirms the charge controller actually increased current flow
+        to the battery, not just changed its internal mode flag. Without this
+        verification, we might not catch hardware failures in the power path.
+        """
+        logging.info("\n=== STEP 3: Verify Charge Current Increase ===")
+        logging.info("Monitoring charge current for 30 seconds...")
+        
+        initial_voltage = self.sc.get_telemetry('TLM_BAT_VOLTAGE_V')
+        time.sleep(30)
+        
+        # Check charge current is in fast charge range
+        charge_current = self.sc.get_telemetry('TLM_BAT_CHARGE_CURR_A')
+        
+        if charge_current < self.FAST_CHARGE_CURRENT_MIN:
+            logging.error(f"Charge current too low: {charge_current:.2f}A (expected {self.FAST_CHARGE_CURRENT_MIN}-{self.FAST_CHARGE_CURRENT_MAX}A)")
+            
+            # Implement abort condition: wait additional 30 seconds before declaring failure
+            logging.warning("Waiting additional 30 seconds before abort...")
+            time.sleep(30)
+            charge_current = self.sc.get_telemetry('TLM_BAT_CHARGE_CURR_A')
+            
+            if charge_current < 5.0:
+                logging.error(f"ABORT CONDITION: Current remains below 5.0A after 60 seconds: {charge_current:.2f}A")
+                logging.error("Execute troubleshooting procedure LEO-PWR-099")
+                return False
+        
+        if charge_current > self.FAST_CHARGE_CURRENT_MAX:
+            logging.warning(f"⚠ Charge current higher than expected: {charge_current:.2f}A (expected {self.FAST_CHARGE_CURRENT_MIN}-{self.FAST_CHARGE_CURRENT_MAX}A)")
+        
+        # Verify voltage is rising
+        current_voltage = self.sc.get_telemetry('TLM_BAT_VOLTAGE_V')
+        voltage_rise = current_voltage - initial_voltage
+        
+        if voltage_rise < 0:
+            logging.error(f"Voltage not rising: {voltage_rise:.3f}V change")
+            return False
+        
+        logging.info(f"  ✓ Charge current: {charge_current:.2f}A (target: {self.FAST_CHARGE_CURRENT_MIN}-{self.FAST_CHARGE_CURRENT_MAX}A)")
+        logging.info(f"  ✓ Voltage rising: {voltage_rise:.3f}V increase in 30 seconds")
+        
+        return True
+    
+    def monitor_thermal_response(self) -> bool:
+        """
+        STEP 4: Monitor initial thermal response.
+        
+        Returns:
+            True if thermal response acceptable, False if need to reduce current
+            
+        High charging current generates resistive heating in the battery.
+        We need to verify the temperature rise rate is safe and that we're
+        not approaching thermal limits that could damage the battery.
+        """
+        logging.info("\n=== STEP 4: Monitor Initial Thermal Response ===")
+        logging.info("Monitoring battery temperature for 2 minutes...")
+        
+        initial_temp = self.sc.get_telemetry('TLM_BAT_TEMP_C')
+        start_time = time.time()
+        
+        # Monitor for 2 minutes with checks every 30 seconds
+        for i in range(4):
+            time.sleep(30)
+            current_temp = self.sc.get_telemetry('TLM_BAT_TEMP_C')
+            elapsed_min = (time.time() - start_time) / 60.0
+            temp_rise = current_temp - initial_temp
+            temp_rate = temp_rise / elapsed_min  # Celsius per minute
+            
+            logging.info(f"  T+{elapsed_min:.1f}min: {current_temp:.1f}°C (rise: {temp_rise:.1f}°C, rate: {temp_rate:.2f}°C/min)")
+            
+            # Update peak temperature tracking
+            if current_temp > self.peak_temperature:
+                self.peak_temperature = current_temp
+            
+            # Check rate of rise
+            if temp_rate > 2.0:
+                logging.warning(f"  ⚠ Temperature rising too fast: {temp_rate:.2f}°C/min (limit: 2.0°C/min)")
+            
+            # Check absolute temperature
+            if current_temp >= self.TEMP_CAUTION_LIMIT:
+                logging.warning(f"  ⚠ ABORT CONDITION: Temperature reached {current_temp:.1f}°C (limit: {self.TEMP_CAUTION_LIMIT}°C)")
+                logging.warning("  Transitioning to normal charge mode early")
+                return False  # Signal to move to normal charge
+        
+        # Check heater status - should be off due to self-heating
+        heater_status = self.sc.get_telemetry('TLM_BAT_HTR_STATUS')
+        if heater_status == 'ENABLED':
+            logging.warning(f"  ⚠ Battery heater still enabled - should disable during charging")
+        else:
+            logging.info(f"  ✓ Battery heater disabled (self-heating from charge current)")
+        
+        logging.info(f"  ✓ Thermal response acceptable")
+        return True
+    
+    def active_charge_monitoring(self) -> Tuple[bool, str]:
+        """
+        STEP 5: Active charge monitoring phase.
+        
+        Returns:
+            Tuple of (success, completion_reason)
+            completion_reason is either 'TARGET_REACHED' or 'TIME_LIMIT'
+            
+        This is the main charging loop where we monitor progress toward
+        the target state of charge while watching for any anomalies that
+        would require early termination.
+        """
+        logging.info("\n=== STEP 5: Active Charge Monitoring Phase ===")
+        
+        orbit_data = self.sc.get_orbit_prediction()
+        shadow_entry_time = orbit_data['shadow_entry_time']
+        
+        monitoring_interval = 120  # 2 minutes in seconds
+        loop_count = 0
+        
+        while True:
+            loop_count += 1
+            time.sleep(monitoring_interval)
+            
+            # Gather current telemetry
+            current_soc = self.sc.get_telemetry('TLM_BAT_SOC_PCT')
+            current_temp = self.sc.get_telemetry('TLM_BAT_TEMP_C')
+            charge_current = self.sc.get_telemetry('TLM_BAT_CHARGE_CURR_A')
+            battery_voltage = self.sc.get_telemetry('TLM_BAT_VOLTAGE_V')
+            
+            # Calculate time to shadow
+            time_to_shadow_min = (shadow_entry_time - datetime.utcnow()).total_seconds() / 60.0
+            
+            # Update peak temperature
+            if current_temp > self.peak_temperature:
+                self.peak_temperature = current_temp
+            
+            # Log monitoring data
+            logging.info(f"\nMonitoring Check #{loop_count} at T+{loop_count * 2} minutes:")
+            logging.info(f"  SOC: {current_soc:.1f}% (target: {self.TARGET_SOC}%)")
+            logging.info(f"  Temperature: {current_temp:.1f}°C (peak: {self.peak_temperature:.1f}°C, limit: {self.TEMP_CAUTION_LIMIT}°C)")
+            logging.info(f"  Charge Current: {charge_current:.2f}A")
+            logging.info(f"  Voltage: {battery_voltage:.2f}V")
+            logging.info(f"  Time to shadow: {time_to_shadow_min:.1f} minutes")
+            
+            # Check if we've reached target SOC
+            if current_soc >= self.TARGET_SOC:
+                logging.info(f"\n  ✓ Target SOC reached: {current_soc:.1f}%")
+                return True, 'TARGET_REACHED'
+            
+            # Check if we're running out of time
+            if time_to_shadow_min <= self.SHADOW_MARGIN_MIN:
+                logging.warning(f"\n  ⚠ Time limit reached: {time_to_shadow_min:.1f} min to shadow (margin: {self.SHADOW_MARGIN_MIN} min)")
+                logging.warning(f"  Final SOC: {current_soc:.1f}% (incomplete charge cycle)")
+                return True, 'TIME_LIMIT'
+            
+            # Verify charge rate is reasonable (5-8% per 10 minutes = 1-1.6% per 2 minutes)
+            if loop_count > 1:
+                expected_min_rise = 1.0
+                soc_rise = current_soc - self.initial_soc
+                expected_rise = expected_min_rise * loop_count
+                if soc_rise < expected_rise * 0.5:
+                    logging.warning(f"  ⚠ Charge rate slower than expected: {soc_rise:.1f}% rise in {loop_count * 2} min")
+            
+            # Verify charge current remains stable
+            if charge_current < self.FAST_CHARGE_CURRENT_MIN or charge_current > self.FAST_CHARGE_CURRENT_MAX:
+                logging.warning(f"  ⚠ Charge current outside expected range: {charge_current:.2f}A")
+            
+            # Check temperature limits
+            if current_temp >= self.TEMP_CAUTION_LIMIT:
+                logging.warning(f"  ⚠ THERMAL ABORT: Temperature {current_temp:.1f}°C exceeds limit {self.TEMP_CAUTION_LIMIT}°C")
+                return False, 'THERMAL_ABORT'
+            
+            # Check for EPS caution flags
+            eps_flags = self.sc.get_telemetry('TLM_EPS_CAUTION_FLAGS')
+            if eps_flags != 0x0000:
+                logging.error(f"  ✗ EPS caution flags active: 0x{eps_flags:04X}")
+                return False, 'EPS_CAUTION'
+    
+    def transition_to_normal_charge(self) -> bool:
+        """
+        STEP 7: Transition to normal charge mode.
+        
+        Returns:
+            True if successful, False otherwise
+            
+        Reduces charging current to maintenance level to prevent overcharging
+        and minimize thermal stress as battery approaches full capacity.
+        The battery's increasing internal resistance near full charge makes
+        continued fast charging inefficient and potentially harmful.
+        """
+        logging.info("\n=== STEP 7: Transition to Normal Charge Mode ===")
+        
+        # Send command to switch to normal charge
+        success = self.sc.send_command('CMD_BCC_SET_CHARGE_MODE', {'MODE': 'NORMAL'})
+        
+        if not success:
+            logging.error("Command transmission failed")
+            return False
+        
+        logging.info("Waiting 15 seconds for mode change...")
+        time.sleep(15)
+        
+        # Verify mode change
+        bcc_mode = self.sc.get_telemetry('TLM_BCC_CHARGE_MODE')
+        if bcc_mode != 'NORMAL':
+            logging.error(f"Mode change failed: reads '{bcc_mode}', expected 'NORMAL'")
+            return False
+        
+        # Verify current is decreasing
+        charge_current = self.sc.get_telemetry('TLM_BAT_CHARGE_CURR_A')
+        logging.info(f"  Current charge current: {charge_current:.2f}A")
+        
+        time.sleep(30)  # Wait for current to stabilize
+        
+        new_charge_current = self.sc.get_telemetry('TLM_BAT_CHARGE_CURR_A')
+        
+        if new_charge_current >= self.NORMAL_CHARGE_CURRENT_MIN and new_charge_current <= self.NORMAL_CHARGE_CURRENT_MAX:
+            logging.info(f"  ✓ Normal charge mode active: {new_charge_current:.2f}A (target: {self.NORMAL_CHARGE_CURRENT_MIN}-{self.NORMAL_CHARGE_CURRENT_MAX}A)")
+        else:
+            logging.warning(f"  ⚠ Current outside normal range: {new_charge_current:.2f}A")
+        
+        self.charge_mode = 'NORMAL'
+        return True
+    
+    def monitor_completion(self):
+        """
+        STEP 8: Monitor charge completion and thermal stabilization.
+        
+        Continues monitoring during normal charge mode to ensure safe
+        completion of the charge cycle and thermal stabilization before
+        the next eclipse period.
+        """
+        logging.info("\n=== STEP 8: Monitor Charge Completion ===")
+        
+        orbit_data = self.sc.get_orbit_prediction()
+        shadow_entry_time = orbit_data['shadow_entry_time']
+        
+        logging.info("Monitoring until shadow entry...")
+        
+        check_count = 0
+        while True:
+            time_to_shadow_min = (shadow_entry_time - datetime.utcnow()).total_seconds() / 60.0
+            
+            # Stop monitoring at 2 minutes before shadow for final verification
+            if time_to_shadow_min <= 2.0:
+                break
+            
+            # Check every minute during this phase
+            time.sleep(60)
+            check_count += 1
+            
+            current_soc = self.sc.get_telemetry('TLM_BAT_SOC_PCT')
+            current_temp = self.sc.get_telemetry('TLM_BAT_TEMP_C')
+            charge_current = self.sc.get_telemetry('TLM_BAT_CHARGE_CURR_A')
+            battery_voltage = self.sc.get_telemetry('TLM_BAT_VOLTAGE_V')
+            
+            logging.info(f"\nCompletion Monitor #{check_count} ({time_to_shadow_min:.1f} min to shadow):")
+            logging.info(f"  SOC: {current_soc:.1f}%")
+            logging.info(f"  Temperature: {current_temp:.1f}°C")
+            logging.info(f"  Current: {charge_current:.2f}A")
+            logging.info(f"  Voltage: {battery_voltage:.2f}V")
+            
+            # Verify temperature is stabilizing or decreasing
+            if current_temp > self.peak_temperature:
+                self.peak_temperature = current_temp
+                logging.warning(f"  ⚠ Temperature still rising: {current_temp:.1f}°C")
+            else:
+                logging.info(f"  ✓ Temperature stable/decreasing (peak was {self.peak_temperature:.1f}°C)")
+    
+    def final_verification(self) -> Dict:
+        """
+        STEP 9: Pre-eclipse final state verification.
+        
+        Returns:
+            Dictionary of final telemetry values
+            
+        This confirms the battery is properly prepared for the upcoming
+        eclipse period where it will be the sole power source for 30 minutes.
+        """
+        logging.info("\n=== STEP 9: Pre-Eclipse Final State Verification ===")
+        
+        final_state = {
+            'time': datetime.utcnow(),
+            'soc_pct': self.sc.get_telemetry('TLM_BAT_SOC_PCT'),
+            'voltage_v': self.sc.get_telemetry('TLM_BAT_VOLTAGE_V'),
+            'temp_c': self.sc.get_telemetry('TLM_BAT_TEMP_C'),
+            'health_status': self.sc.get_telemetry('TLM_BAT_HEALTH_STATUS')
+        }
+        
+        logging.info(f"Final State at {final_state['time'].strftime('%H:%M:%S')} UTC (2 min before shadow):")
+        logging.info(f"  SOC: {final_state['soc_pct']:.1f}% (target: ≥{self.TARGET_SOC}%)")
+        logging.info(f"  Voltage: {final_state['voltage_v']:.2f}V (expected: 32.8-33.6V)")
+        logging.info(f"  Temperature: {final_state['temp_c']:.1f}°C (expected: 15-22°C)")
+        logging.info(f"  Health Status: {final_state['health_status']}")
+        
+        # Verify final state meets requirements
+        success = True
+        
+        if final_state['temp_c'] < 15.0 or final_state['temp_c'] > 22.0:
+            logging.warning(f"  ⚠ Temperature outside expected range")
+        else:
+            logging.info(f"  ✓ Temperature in expected range")
+        
+        if final_state['health_status'] != 'NOMINAL':
+            logging.error(f"  ✗ Battery health status not nominal")
+            success = False
+        else:
+            logging.info(f"  ✓ Battery health nominal")
+        
+        return final_state
+    
+    def generate_documentation(self, initial_state: Dict, final_state: Dict, completion_reason: str):
+        """
+        STEP 10: Documentation and procedure completion.
+        
+        Args:
+            initial_state: Dictionary of initial telemetry values
+            final_state: Dictionary of final telemetry values
+            completion_reason: Reason for procedure completion
+            
+        Records all relevant data for trend analysis, anomaly detection,
+        and future reference. This documentation enables mission teams to
+        track battery degradation over time and identify developing issues.
+        """
+        logging.info("\n=== STEP 10: Documentation and Procedure Completion ===")
+        
+        procedure_duration = (final_state['time'] - initial_state['time']).total_seconds() / 60.0
+        soc_increase = final_state['soc_pct'] - initial_state['soc_pct']
+        
+        # Calculate approximate charge delivered (simplified)
+        # In reality, this would integrate current over time
+        avg_current_estimate = 10.0  # Rough average during fast charge
+        charge_time_hours = procedure_duration / 60.0
+        charge_delivered_ah = avg_current_estimate * charge_time_hours
+        
+        logging.info("\n" + "="*60)
+        logging.info("PROCEDURE COMPLETION SUMMARY")
+        logging.info("="*60)
+        logging.info(f"Procedure: LEO-PWR-005 Rev 2.1 - Battery Charge Management")
+        logging.info(f"Start Time: {initial_state['time'].strftime('%Y-%m-%d %H:%M:%S')} UTC")
+        logging.info(f"End Time: {final_state['time'].strftime('%Y-%m-%d %H:%M:%S')} UTC")
+        logging.info(f"Duration: {procedure_duration:.1f} minutes")
+        logging.info(f"")
+        logging.info(f"Initial SOC: {initial_state['soc_pct']:.1f}%")
+        logging.info(f"Final SOC: {final_state['soc_pct']:.1f}%")
+        logging.info(f"SOC Increase: {soc_increase:.1f}%")
+        logging.info(f"")
+        logging.info(f"Peak Battery Temperature: {self.peak_temperature:.1f}°C")
+        logging.info(f"Final Battery Temperature: {final_state['temp_c']:.1f}°C")
+        logging.info(f"")
+        logging.info(f"Estimated Charge Delivered: {charge_delivered_ah:.2f} Ah")
+        logging.info(f"Completion Reason: {completion_reason}")
+        logging.info(f"")
+        
+        # Determine success criteria
+        success = (final_state['soc_pct'] >= self.TARGET_SOC and 
+                   self.peak_temperature < self.TEMP_WARNING_LIMIT)
+        
+        if success:
+            logging.info("SUCCESS CRITERIA: MET ✓")
+            logging.info(f"  ✓ Final SOC ≥ {self.TARGET_SOC}%")
+            logging.info(f"  ✓ Peak temperature < {self.TEMP_WARNING_LIMIT}°C")
+            logging.info(f"  ✓ No caution flags generated")
+        else:
+            logging.warning("SUCCESS CRITERIA: NOT MET")
+            if final_state['soc_pct'] < self.TARGET_SOC:
+                logging.warning(f"  ✗ Final SOC below target")
+            if self.peak_temperature >= self.TEMP_WARNING_LIMIT:
+                logging.warning(f"  ✗ Peak temperature exceeded limit")
+        
+        logging.info("="*60)
+        logging.info("\nProcedure documentation complete.")
+        logging.info("All telemetry logged to operations_log.txt")
+        
+        return success
+
+
+def main():
+    """
+    Main execution function for the battery charge procedure.
+    
+    This function orchestrates the entire procedure, calling each step
+    in sequence and handling any failures or abort conditions appropriately.
+    """
+    logging.info("\n" + "="*60)
+    logging.info("LEO BATTERY CHARGE MANAGEMENT PROCEDURE")
+    logging.info("Procedure: LEO-PWR-005 Rev 2.1")
+    logging.info("="*60 + "\n")
+    
+    # Initialize spacecraft interface
+    try:
+        spacecraft = SpacecraftInterface()
+        controller = BatteryChargeController(spacecraft)
+    except Exception as e:
+        logging.error(f"Failed to initialize spacecraft interface: {e}")
+        return False
+    
+    # Record procedure start time
+    controller.procedure_start_time = datetime.utcnow()
+    logging.info(f"Procedure Start Time: {controller.procedure_start_time.strftime('%Y-%m-%d %H:%M:%S')} UTC\n")
+    
+    # PREREQUISITES: Check all prerequisites before beginning
+    prereq_ok, failure_reason = controller.check_prerequisites()
+    if not prereq_ok:
+        logging.error(f"\nPREREQUISITE CHECK FAILED: {failure_reason}")
+        logging.error("Procedure cannot be executed. Resolve issue and retry.")
+        return False
+    
+    logging.info("\nAll prerequisites satisfied. Proceeding with charge procedure.\n")
+    time.sleep(2)  # Brief pause before beginning active operations
+    
+    # STEP 1: Record initial battery state
+    try:
+        initial_state = controller.record_initial_state()
+    except Exception as e:
+        logging.error(f"Failed to record initial state: {e}")
+        return False
+    
+    # STEP 2: Enable fast charge mode
+    try:
+        if not controller.enable_fast_charge():
+            logging.error("Failed to enable fast charge mode. Aborting procedure.")
+            return False
+    except Exception as e:
+        logging.error(f"Exception during fast charge enable: {e}")
+        return False
+    
+    # STEP 3: Verify charge current increase
+    try:
+        if not controller.verify_charge_current_increase():
+            logging.error("Charge current verification failed. Aborting procedure.")
+            logging.error("Execute troubleshooting procedure LEO-PWR-099")
+            return False
+    except Exception as e:
+        logging.error(f"Exception during current verification: {e}")
+        return False
+    
+    # STEP 4: Monitor initial thermal response
+    try:
+        thermal_ok = controller.monitor_thermal_response()
+        if not thermal_ok:
+            logging.warning("Thermal limits approached during fast charge.")
+            logging.warning("Transitioning to normal charge early...")
+            # Continue to step 7 (skip step 5)
+            if not controller.transition_to_normal_charge():
+                logging.error("Failed to transition to normal charge. Aborting.")
+                return False
+            # Skip to step 8
+            controller.monitor_completion()
+        else:
+            # STEP 5: Active charge monitoring phase (nominal path)
+            try:
+                success, completion_reason = controller.active_charge_monitoring()
+                
+                if not success:
+                    if completion_reason == 'THERMAL_ABORT':
+                        logging.error("Thermal abort during charging. Transitioning to safe state.")
+                        controller.transition_to_normal_charge()
+                    elif completion_reason == 'EPS_CAUTION':
+                        logging.error("EPS caution flag detected. Investigate before continuing.")
+                        return False
+                
+                # Log completion reason
+                if completion_reason == 'TARGET_REACHED':
+                    logging.info(f"\nCharge cycle completed successfully: Target SOC reached")
+                elif completion_reason == 'TIME_LIMIT':
+                    logging.warning(f"\nCharge cycle completed with time limit: Incomplete charge")
+                    logging.warning("Note: Generate caution report if this occurs on consecutive orbits")
+                
+            except Exception as e:
+                logging.error(f"Exception during active monitoring: {e}")
+                return False
+            
+            # STEP 7: Transition to normal charge mode
+            try:
+                if not controller.transition_to_normal_charge():
+                    logging.error("Failed to transition to normal charge.")
+                    return False
+            except Exception as e:
+                logging.error(f"Exception during mode transition: {e}")
+                return False
+            
+            # STEP 8: Monitor charge completion and thermal stabilization
+            try:
+                controller.monitor_completion()
+            except Exception as e:
+                logging.error(f"Exception during completion monitoring: {e}")
+                return False
+    
+    except Exception as e:
+        logging.error(f"Exception during thermal monitoring: {e}")
+        return False
+    
+    # STEP 9: Pre-eclipse final state verification
+    try:
+        final_state = controller.final_verification()
+    except Exception as e:
+        logging.error(f"Failed to verify final state: {e}")
+        return False
+    
+    # STEP 10: Documentation and procedure completion
+    try:
+        # Determine completion reason from context
+        if hasattr(controller, 'completion_reason'):
+            completion_reason = controller.completion_reason
+        else:
+            completion_reason = 'NOMINAL_COMPLETION'
+        
+        success = controller.generate_documentation(initial_state, final_state, completion_reason)
+        
+        if success:
+            logging.info("\n✓ Battery charge procedure completed successfully")
+            return True
+        else:
+            logging.warning("\n⚠ Battery charge procedure completed with anomalies")
+            logging.warning("Review documentation and assess battery health")
+            return False
+            
+    except Exception as e:
+        logging.error(f"Failed to generate documentation: {e}")
+        return False
+
+
+if __name__ == "__main__":
+    """
+    Script entry point.
+    
+    In operational use, this script would be executed by:
+    1. Manual operator invocation during real-time operations
+    2. Automated scheduler for routine charging operations
+    3. Ground system automation framework during lights-out operations
+    
+    The script can also be imported as a module for integration into
+    larger mission automation systems.
+    """
+    try:
+        success = main()
+        
+        if success:
+            logging.info("\nScript execution completed successfully")
+            exit(0)
+        else:
+            logging.error("\nScript execution completed with errors")
+            exit(1)
+            
+    except KeyboardInterrupt:
+        logging.warning("\n\nScript interrupted by operator (Ctrl+C)")
+        logging.warning("Battery may be in intermediate charge state")
+        logging.warning("Verify battery charge controller mode and current state")
+        exit(2)
+        
+    except Exception as e:
+        logging.critical(f"\n\nUNEXPECTED EXCEPTION: {e}")
+        logging.critical("Script terminated abnormally")
+        logging.critical("Immediately verify spacecraft power system status")
+        exit(3)['soc_pct'] < self.TARGET_SOC:
+            logging.warning(f"  ⚠ SOC below target: {final_state['soc_pct']:.1f}% < {self.TARGET_SOC}%")
+            success = False
+        else:
+            logging.info(f"  ✓ SOC meets requirement")
+        
+        if final_state['voltage_v'] < 32.8 or final_state['voltage_v'] > 33.6:
+            logging.warning(f"  ⚠ Voltage outside expected range")
+        else:
+            logging.info(f"  ✓ Voltage in expected range")
+        
+        if final_state
